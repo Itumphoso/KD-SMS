@@ -1,0 +1,5 @@
+customtkinter>=5.2.2
+winrt-Windows.Devices.Sms>=2.0.1
+winrt-Windows.Foundation>=2.0.1
+pyserial>=3.5
+winotify>=1.1.0
