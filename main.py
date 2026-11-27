@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import queue
-import tkinter as tk
 
 from database import Database
 from modem_handler import AsyncLoopThread, ModemAccessDenied, ModemHandler
@@ -42,44 +40,44 @@ def main() -> None:
     else:
         future = async_loop.submit(modem.initialize())
 
+        def start_serial_diagnostic() -> None:
+            """Run optional COM port diagnostics and log their results."""
+            scan = async_loop.submit(modem.diagnose_serial_ports())
+
+            def report_scan() -> None:
+                if scan.done():
+                    try:
+                        LOGGER.info("Serial diagnostics: %s", scan.result())
+                    except Exception:
+                        LOGGER.exception("Serial diagnostic failed")
+                else:
+                    app.after(250, report_scan)
+
+            app.after(250, report_scan)
+
         def check_initialization() -> None:
+            """Update the connection pill after asynchronous modem initialization."""
             if not future.done():
                 app.after(150, check_initialization)
                 return
             try:
                 info = future.result()
                 device = info.get("device_information")
-                app.set_modem_status("Modem Ready", ready=True, account=info.get("account_phone_number", ""))
+                app.set_modem_status(
+                    "Modem Ready", ready=True, account=info.get("account_phone_number", "")
+                )
                 if device:
                     LOGGER.info("Connected cellular class: %s", info.get("cellular_class"))
             except ModemAccessDenied as exc:
                 app.set_modem_status("Access Denied - Needs MSIX")
                 LOGGER.warning("%s", exc)
                 if args.diagnostic:
-                    scan = async_loop.submit(modem.diagnose_serial_ports())
-                    def report_scan() -> None:
-                        if scan.done():
-                            try:
-                                LOGGER.info("Serial diagnostics: %s", scan.result())
-                            except Exception:
-                                LOGGER.exception("Serial diagnostic failed")
-                        else:
-                            app.after(250, report_scan)
-                    app.after(250, report_scan)
+                    start_serial_diagnostic()
             except Exception as exc:
                 app.set_modem_status("Modem unavailable · preview available")
                 LOGGER.warning("Could not initialize modem: %s", exc)
                 if args.diagnostic:
-                    scan = async_loop.submit(modem.diagnose_serial_ports())
-                    def report_scan() -> None:
-                        if scan.done():
-                            try:
-                                LOGGER.info("Serial diagnostics: %s", scan.result())
-                            except Exception:
-                                LOGGER.exception("Serial diagnostic failed")
-                        else:
-                            app.after(250, report_scan)
-                    app.after(250, report_scan)
+                    start_serial_diagnostic()
 
         app.after(150, check_initialization)
     app.mainloop()

@@ -29,7 +29,7 @@ class SMSApp(ctk.CTk):
         self.on_new_message = on_new_message
         self.notification = notification
         self.active_phone: str | None = None
-        self._future_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._future_queue: queue.Queue[tuple[str, Any, Any]] = queue.Queue()
         self.title("KD SMS")
         self.geometry("1050x720")
         self.minsize(800, 560)
@@ -89,10 +89,12 @@ class SMSApp(ctk.CTk):
         self.send_button.grid(row=0, column=1, rowspan=2, sticky="e")
 
     def set_modem_status(self, text: str, ready: bool = False, account: str = "") -> None:
+        """Update the modem status indicator and optional SIM account number."""
         self.status_label.configure(text=f"● {text}", text_color="#25845b" if ready else "#c58b1b")
         self.account_label.configure(text=account)
 
     def refresh_conversations(self) -> None:
+        """Reload the sidebar from the local database."""
         for child in self.conversation_list.winfo_children():
             child.destroy()
         for conversation in self.database.list_conversations(self.search_var.get()):
@@ -112,6 +114,7 @@ class SMSApp(ctk.CTk):
             button.pack(fill="x", padx=2, pady=3)
 
     def open_conversation(self, phone_number: str) -> None:
+        """Display one conversation in the chat pane."""
         self.active_phone = phone_number
         self.chat_heading.configure(text=phone_number)
         self._render_messages()
@@ -133,6 +136,7 @@ class SMSApp(ctk.CTk):
         self.message_list.after(50, self._scroll_to_bottom)
 
     def _scroll_to_bottom(self) -> None:
+        """Scroll chat history to its newest message."""
         try:
             self.message_list._parent_canvas.yview_moveto(1.0)
         except Exception:
@@ -140,6 +144,7 @@ class SMSApp(ctk.CTk):
 
     @staticmethod
     def _short_time(value: str) -> str:
+        """Format an ISO timestamp for the compact conversation UI."""
         if not value:
             return ""
         try:
@@ -149,49 +154,56 @@ class SMSApp(ctk.CTk):
             return value[:16]
 
     def _update_counter(self, _event: Any = None) -> None:
+        """Show a basic GSM-length SMS count for the current text."""
         length = len(self.text_box.get("1.0", "end-1c"))
         segments = max(1, math.ceil(length / 160))
         remainder = length if length <= 160 else length % 153 or 153
         self.counter_label.configure(text=f"{remainder} / {160 if segments == 1 else 153} · {segments} SMS")
 
     def _handle_return(self, event: Any) -> str | None:
-        if event.state & 0x0001:  # Shift+Enter inserts a newline.
+        """Enter sends; Shift+Enter keeps the normal newline behavior."""
+        if event.state & 0x0001:
             return None
         self.send_message()
         return "break"
 
     def new_message(self) -> None:
+        """Prompt for a recipient and open an empty conversation."""
         phone = ctk.CTkInputDialog(text="Enter the recipient phone number:", title="New message").get_input()
         if phone and phone.strip():
             self.active_phone = phone.strip()
             self.chat_heading.configure(text=self.active_phone)
-            self.database.list_conversations()  # Ensure the view refreshes even before first send.
             self._render_messages()
             self.text_box.focus_set()
 
     def sync_sim(self) -> None:
+        """Fetch stored SIM messages without blocking Tk's event loop."""
         self.sync_button.configure(state="disabled", text="Syncing…")
-        self._future_queue.put(("sync", self.async_loop.submit(self.modem.fetch_all_messages())))
+        future = self.async_loop.submit(self.modem.fetch_all_messages())
+        self._future_queue.put(("sync", future, None))
 
     def send_message(self) -> None:
-        if not self.active_phone:
+        """Send the composed text asynchronously and persist it on success."""
+        phone = self.active_phone
+        if not phone:
             self.set_modem_status("Choose a conversation first")
             return
         text = self.text_box.get("1.0", "end-1c").strip()
         if not text:
             return
         self.send_button.configure(state="disabled", text="Sending…")
-        self._future_queue.put(("send", self.async_loop.submit(self.modem.send_sms(self.active_phone, text))))
-        self._pending_text = text
+        future = self.async_loop.submit(self.modem.send_sms(phone, text))
+        self._future_queue.put(("send", future, (phone, text)))
 
     def _poll_background(self) -> None:
+        """Apply completed modem operations on the Tk thread."""
         while True:
             try:
-                operation, future = self._future_queue.get_nowait()
+                operation, future, context = self._future_queue.get_nowait()
             except queue.Empty:
                 break
             if not future.done():
-                self._future_queue.put((operation, future))
+                self._future_queue.put((operation, future, context))
                 break
             try:
                 result = future.result()
@@ -202,10 +214,12 @@ class SMSApp(ctk.CTk):
                     self.refresh_conversations()
                     self._render_messages()
                 elif operation == "send":
-                    self.database.add_message(self.active_phone or "", self._pending_text, direction="out", status="sent")
-                    self.text_box.delete("1.0", "end")
-                    self._update_counter()
-                    self._render_messages()
+                    phone, text = context
+                    self.database.add_message(phone, text, direction="out", status="sent")
+                    if self.active_phone == phone:
+                        self.text_box.delete("1.0", "end")
+                        self._update_counter()
+                        self._render_messages()
                     self.refresh_conversations()
                     self.set_modem_status("Modem Ready", ready=True)
             except Exception as exc:
@@ -218,12 +232,17 @@ class SMSApp(ctk.CTk):
         self.after(150, self._poll_background)
 
     def _poll_incoming(self) -> None:
+        """Drain incoming message events and update local state and notifications."""
         while True:
             try:
                 item = self.modem.incoming.get_nowait()
             except queue.Empty:
                 break
-            self.database.add_message(item["phone_number"], item["body"], item["timestamp"], "in", "received")
+            inserted = self.database.add_message(
+                item["phone_number"], item["body"], item["timestamp"], "in", "received"
+            )
+            if inserted is None:
+                continue
             self.refresh_conversations()
             if self.active_phone == item["phone_number"]:
                 self._render_messages()
@@ -233,6 +252,7 @@ class SMSApp(ctk.CTk):
         self.after(250, self._poll_incoming)
 
     def _close(self) -> None:
+        """Release modem, asyncio, and database resources before closing."""
         self.modem.close()
         self.async_loop.stop()
         self.database.close()

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import queue
-import re
 import threading
 from datetime import datetime, timezone
 from typing import Any
@@ -25,6 +24,7 @@ class ModemHandler:
         self.incoming: queue.Queue[dict[str, str]] = queue.Queue()
         self.last_error = ""
         self._received_token: Any | None = None
+        self._received_event: Any | None = None
 
     async def initialize(self) -> dict[str, Any]:
         """Open the default Windows SMS device and register its receive event."""
@@ -37,7 +37,8 @@ class ModemHandler:
             self.device_information = getattr(self.device, "device_information", None)
             self.account_phone_number = str(getattr(self.device, "account_phone_number", "") or "")
             self.cellular_class = str(getattr(self.device, "cellular_class", "Unknown"))
-            self._received_token = self.device.sms_message_received.add בק(self._on_message_received)
+            self._received_event = self.device.sms_message_received
+            self._received_token = self._received_event.add_handler(self._on_message_received)
             self.last_error = ""
             return {
                 "device_information": self.device_information,
@@ -53,6 +54,7 @@ class ModemHandler:
 
     @staticmethod
     def _is_access_denied(exc: BaseException) -> bool:
+        """Recognize common HRESULT and WinRT access-denied error forms."""
         text = f"{type(exc).__name__} {exc}".lower()
         return "accessdenied" in text or "access denied" in text or "0x80070005" in text
 
@@ -60,12 +62,22 @@ class ModemHandler:
         """Convert a WinRT receive event into a plain dict for the UI thread."""
         try:
             message = getattr(event_args, "message", event_args)
-            phone = str(getattr(message, "from", "") or getattr(message, "phone_number", ""))
+            phone = str(
+                getattr(message, "from_", "")
+                or getattr(message, "from", "")
+                or getattr(message, "phone_number", "")
+            )
             body = str(getattr(message, "body", "") or "")
             timestamp = getattr(message, "timestamp", None)
-            timestamp_text = timestamp.isoformat() if hasattr(timestamp, "isoformat") else datetime.now(timezone.utc).isoformat()
+            timestamp_text = (
+                timestamp.isoformat()
+                if hasattr(timestamp, "isoformat")
+                else datetime.now(timezone.utc).isoformat()
+            )
             if phone and body:
-                self.incoming.put({"phone_number": phone, "body": body, "timestamp": timestamp_text})
+                self.incoming.put(
+                    {"phone_number": phone, "body": body, "timestamp": timestamp_text}
+                )
         except Exception as exc:  # Event callbacks must not propagate into WinRT.
             self.last_error = f"Could not decode incoming SMS: {exc}"
 
@@ -79,14 +91,25 @@ class ModemHandler:
             messages = await self.device.message_store.get_messages_async(SmsMessageFilter.ALL)
         except Exception as exc:
             if self._is_access_denied(exc):
-                raise ModemAccessDenied("Access denied while reading the SMS store; package with cellularMessaging.") from exc
+                raise ModemAccessDenied(
+                    "Access denied while reading the SMS store; package with cellularMessaging."
+                ) from exc
             raise
         result: list[dict[str, str]] = []
         for message in messages:
-            phone = str(getattr(message, "from", "") or getattr(message, "phone_number", "") or "")
+            phone = str(
+                getattr(message, "from_", "")
+                or getattr(message, "from", "")
+                or getattr(message, "phone_number", "")
+                or ""
+            )
             body = str(getattr(message, "body", "") or "")
             timestamp = getattr(message, "timestamp", None)
-            stamp = timestamp.isoformat() if hasattr(timestamp, "isoformat") else datetime.now(timezone.utc).isoformat()
+            stamp = (
+                timestamp.isoformat()
+                if hasattr(timestamp, "isoformat")
+                else datetime.now(timezone.utc).isoformat()
+            )
             if phone and body:
                 result.append({"phone_number": phone, "body": body, "timestamp": stamp})
         return result
@@ -125,7 +148,12 @@ class ModemHandler:
         findings: list[dict[str, str]] = []
         for port_info in list_ports.comports():
             try:
-                with serial.Serial(port_info.device, baudrate=baudrate, timeout=1.5, write_timeout=1.5) as port:
+                with serial.Serial(
+                    port_info.device,
+                    baudrate=baudrate,
+                    timeout=1.5,
+                    write_timeout=1.5,
+                ) as port:
                     port.reset_input_buffer()
                     port.write(b"AT+CMGF=1\r")
                     port.flush()
@@ -144,11 +172,13 @@ class ModemHandler:
 
     def close(self) -> None:
         """Unregister the event handler when supported by the WinRT projection."""
-        if self.device is not None and self._received_token is not None:
+        if self._received_event is not None and self._received_token is not None:
             try:
-                self.device.sms_message_received.remove(self._received_token)
+                self._received_event.remove_handler(self._received_token)
             except Exception:
                 pass
+        self._received_event = None
+        self._received_token = None
         self.device = None
 
 
